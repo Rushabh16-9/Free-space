@@ -371,6 +371,8 @@ def parse_line(
         return None
     verb = m.group(1).lower()
     rest = m.group(2).strip()
+    if verb == "win" and not rest:
+        return Command("press", {"keys": ["cmd"]}, s, index)
     verb_raw = verb
     verb = VERB_ALIASES.get(verb, verb)
     if verb not in VERBS:

@@ -191,6 +191,7 @@ class WindowsBackend:
 
     def __init__(self) -> None:
         ensure_dpi_aware()
+        self._use_clipboard_paste = True
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
         self._user32.SendInput.restype = wintypes.UINT
@@ -228,6 +229,75 @@ class WindowsBackend:
             flags |= KEYEVENTF_EXTENDEDKEY
         return [_key_input(vk=vk, scan=scan, flags=flags)]
 
+    def _paste_clipboard(self, text: str) -> bool:
+        """Copy `text` to the Windows clipboard (CF_UNICODETEXT) and send Ctrl+V.
+
+        Prevents Electron/Chromium/Notepad KEYEVENTF_UNICODE key-repeat and
+        dropped-character glitches on long strings (> 15 chars).
+        """
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+        kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalUnlock.restype = wintypes.BOOL
+        kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+        self._user32.OpenClipboard.argtypes = [wintypes.HWND]
+        self._user32.OpenClipboard.restype = wintypes.BOOL
+        self._user32.EmptyClipboard.argtypes = []
+        self._user32.EmptyClipboard.restype = wintypes.BOOL
+        self._user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        self._user32.SetClipboardData.restype = wintypes.HANDLE
+        self._user32.CloseClipboard.argtypes = []
+        self._user32.CloseClipboard.restype = wintypes.BOOL
+
+        data = (text.replace("\r\n", "\n").replace("\n", "\r\n") + "\0").encode("utf-16-le")
+        hmem = kernel32.GlobalAlloc(0x0002, len(data))  # GMEM_MOVEABLE
+        if not hmem:
+            return False
+        ptr = kernel32.GlobalLock(hmem)
+        if not ptr:
+            kernel32.GlobalFree(hmem)
+            return False
+        ctypes.memmove(ptr, data, len(data))
+        kernel32.GlobalUnlock(hmem)
+
+        opened = False
+        for _ in range(5):
+            if self._user32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.02)
+        if not opened:
+            kernel32.GlobalFree(hmem)
+            return False
+        try:
+            self._user32.EmptyClipboard()
+            if not self._user32.SetClipboardData(13, hmem):  # CF_UNICODETEXT
+                kernel32.GlobalFree(hmem)
+                return False
+            hmem = None  # owned by Windows clipboard now
+        finally:
+            self._user32.CloseClipboard()
+
+        # Send Ctrl+V via SendInput with VK_LCONTROL (0xA2) and brief gaps between
+        # down/up so Electron, VS Code/Antigravity, and Windows dialogs reliably
+        # register the Ctrl modifier and complete the paste before the next command.
+        vk_lctrl = VK_NAMES["control"]  # 0xA2
+        vk_v = ord("V")
+        self._dispatch(self._vk_inputs(vk_lctrl, up=False))
+        time.sleep(0.02)
+        self._dispatch(self._vk_inputs(vk_v, up=False))
+        time.sleep(0.02)
+        self._dispatch(self._vk_inputs(vk_v, up=True))
+        time.sleep(0.02)
+        self._dispatch(self._vk_inputs(vk_lctrl, up=True))
+        time.sleep(0.15)
+        return True
+
     def post(self, e: OSEvent) -> None:
         if e.kind == "sleep":
             time.sleep(e.ms / 1000.0)
@@ -263,13 +333,20 @@ class WindowsBackend:
             self._dispatch(self._vk_inputs(vk, up=e.kind == "key_up"))
             return
         if e.kind == "unicode":
+            raw_text = (e.text or "").replace("\r\n", "\n")
+            if getattr(self, "_use_clipboard_paste", False) and len(raw_text) >= 3:
+                try:
+                    if self._paste_clipboard(raw_text):
+                        return
+                except Exception:
+                    pass
             # Line breaks and tabs go as VK_RETURN / VK_TAB: most Windows controls
             # ignore a KEYEVENTF_UNICODE LF or TAB. Everything else is UTF-16 units.
             # One character per SendInput call, TYPE_GAP_S apart (public #1260, as
             # the Windows client since public #939): one burst of KEYEVENTF_UNICODE
             # records dropped and repeated characters in Windows 11 Notepad while
             # SendInput accepted every record. A surrogate pair stays in one call.
-            text = (e.text or "").replace("\r\n", "\n")
+            text = raw_text
             for n, ch in enumerate(text):
                 if n:
                     time.sleep(TYPE_GAP_S)

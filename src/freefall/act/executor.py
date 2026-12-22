@@ -83,7 +83,16 @@ class Executor:
                 return res
         try:
             mapping = Mapping.for_frame(frame) if frame is not None else None
-            res.events = plan_events(cmd, mapping, deepcopy(self.held))
+            if (
+                cmd.verb == "type"
+                and len(cmd.args.get("text", "")) >= 3
+                and getattr(self.backend, "_use_clipboard_paste", False)
+            ):
+                # Keep strings >= 3 chars as one event so WindowsBackend pastes once via Ctrl+V
+                # instead of splitting into 20-char chunks or dropping KEYEVENTF_UNICODE chars.
+                res.events = [OSEvent("unicode", text=cmd.args["text"])]
+            else:
+                res.events = plan_events(cmd, mapping, deepcopy(self.held))
         except Exception as exc:
             res.error = str(exc)
             return res
