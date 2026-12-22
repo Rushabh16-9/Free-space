@@ -31,7 +31,13 @@ def plain_note(text: str) -> str:
 _MAC_SHORTCUTS = """- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+tab switches apps.
 - Use app menus by keyboard, never by clicking the menu bar (in drive mode that click is refused): press the item's shortcut (cmd+o, cmd+s, cmd+,), or press cmd+shift+/ to search the Help menu, type the item name, then press down and return."""
 # Off macOS the shortcut key is ctrl; `cmd` (alias win) is the Windows or Super key.
-_WINDOWS_SHORTCUTS = """- Press win to open Start, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps.
+_WINDOWS_SHORTCUTS = """- Before pressing win to open an app, ALWAYS check "Open windows" and the Windows taskbar at the bottom of the screen first. If the app is already listed in "Open windows" or has an active taskbar icon, click its taskbar icon (or use alt+tab) to focus it instead of searching Start again.
+- Always write press win (never bare win) to open Start, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps.
+- When opening an app via Start (press win, wait 600, type "app name"), ALWAYS write wait 800 BEFORE press return so Windows Search finishes selecting the top result, then wait 2500.
+- After press return to open an app, ALWAYS end the turn immediately so the next screenshot confirms the app window is open and focused. NEVER search Start a second time on the next turn if the app is already opening or in Open windows; wait 2000 or click its taskbar icon instead. NEVER type inside the app or write done in the same turn as opening the app.
+- After pressing ctrl+o or ctrl+s (or opening a File Open/Save dialog), ALWAYS wait 1000 and end the turn so the next screenshot shows the dialog and focused File name field before typing a path or filename. In Windows Save/Open dialogs, you can type a full path like "D:\\folder\\file.txt" directly into the File name box.
+- NEVER type or paste text that already appears in Confirmed commands from a previous turn; check Confirmed commands first and move to the next step (e.g. saving or done).
+- In VS Code / Antigravity / Cursor, ctrl+o opens a file picker (for folders, click "Open Folder" or use File -> Open Folder).
 - On this computer ctrl is the shortcut key. win (also called cmd) is the Windows key: press it alone, never in a shortcut.
 - Use app menus by keyboard, never by clicking the menu bar: press the item's shortcut (ctrl+o, ctrl+s), or press alt to reach the menu bar, then the arrow keys and return.
 - Use ctrl+c and ctrl+v for the clipboard. press del removes the next character, press backspace the previous one.

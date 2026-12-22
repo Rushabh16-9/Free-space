@@ -60,6 +60,7 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
+from ..doc_converter import build_document_hints
 from .prompt import build_context, system_prompt
 from .stream_guard import StreamGuard
 
@@ -75,6 +76,39 @@ LET_GO_TIMEOUT_S = 3.0
 ANSWER_KEY = "user key_down"
 ANSWER_GRACE_S = 0.1
 RETURN_KEYCODES = frozenset({0x0D}) if sys.platform == "win32" else frozenset({36, 76})
+
+
+def _visible_window_titles(limit: int = 12) -> list[str]:
+    """Return non-empty titles of visible top-level Windows apps for taskbar awareness."""
+    if sys.platform != "win32":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        titles: list[str] = []
+        seen: set[str] = set()
+        cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def enum_cb(hwnd, _lp):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.strip()
+            if title and title not in {"Program Manager", "Freefall", "Freefall Overlay"} and title not in seen:
+                seen.add(title)
+                titles.append(title[:80])
+            return len(titles) < limit
+
+        user32.EnumWindows(cb_type(enum_cb), 0)
+        return titles
+    except Exception:
+        return []
 # The sink saw a stop after its last await before posting the line: the
 # line was never sent (server/dispatch.py WireSink.execute).
 STOPPED_BEFORE_SEND = "stopped_before_send"
@@ -508,6 +542,9 @@ class Brain:
         self._stroke_points = 0
         self._stroke_capped = False
         self._opened: str | None = None  # name of the last `open "..."` that ran
+        self._win_start_state: str = ""  # "", "win", or "typed" for Windows Start Search delay
+        self._win_app_launch_pending: bool = False
+        self._win_focus_hotkey_pending: bool = False
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
@@ -1436,6 +1473,27 @@ class Brain:
         if refocus_error:
             res = ExecResult(cmd, error=refocus_error)
         else:
+            if not self.cfg.dry_run and not self.cfg.guide and resolve_platform(self.cfg.platform) == "windows":
+                # Windows Start Search indexes asynchronously: wait before Return so
+                # the top app result is selected, and wait after Return before typing
+                # into the newly launched app if the model kept writing in one turn.
+                if self._win_start_state == "typed" and cmd.verb == "press" and cmd.args.get("keys") == ["return"]:
+                    elapsed = self.clock.now() - (self._last_dispatch_t or 0.0)
+                    if elapsed < 0.75:
+                        await self._blip_sleep(0.75 - elapsed)
+                elif self._win_app_launch_pending and cmd.verb == "type":
+                    elapsed = self.clock.now() - (self._last_dispatch_t or 0.0)
+                    if elapsed < 1.5:
+                        await self._blip_sleep(1.5 - elapsed)
+                    self._win_app_launch_pending = False
+                elif self._win_focus_hotkey_pending and cmd.verb == "type":
+                    elapsed = self.clock.now() - (self._last_dispatch_t or 0.0)
+                    if elapsed < 0.95:
+                        await self._blip_sleep(0.95 - elapsed)
+                    self._win_focus_hotkey_pending = False
+            if self._stopping():
+                self._skip_stopped(cmd, timing, held)
+                return
             res = await self.executor.execute(
                 replace(cmd, args={**cmd.args, "ax_only": True}) if verdict.fast else cmd, frame
             )
@@ -1501,6 +1559,27 @@ class Brain:
         self._report(cmd, res.events, verdict, timing)
         if cmd.verb == "note" and res.error is None:
             self.tasks.note_for(note_task_id, cmd.args["text"])
+        if res.error is None and resolve_platform(self.cfg.platform) == "windows":
+            keys = cmd.args.get("keys") if cmd.verb == "press" else None
+            if keys in (["cmd"], ["win"]):
+                self._win_start_state = "win"
+                self._win_app_launch_pending = False
+            elif self._win_start_state == "win" and cmd.verb == "type":
+                self._win_start_state = "typed"
+            elif self._win_start_state == "typed" and keys == ["return"]:
+                self._win_start_state = ""
+                self._win_app_launch_pending = True
+            elif keys in (["control", "n"], ["control", "o"], ["control", "s"], ["control", "t"], ["option", "f"]):
+                self._win_focus_hotkey_pending = True
+            elif cmd.verb in ("click", "double"):
+                self._win_start_state = ""
+                self._win_app_launch_pending = False
+                self._win_focus_hotkey_pending = False
+            elif cmd.verb != "wait":
+                self._win_start_state = ""
+                self._win_focus_hotkey_pending = False
+                if cmd.verb != "type":
+                    self._win_app_launch_pending = False
         if cmd.verb == "open" and res.error is None:
             # A URL names a resource, not the browser or mail app that handles it.
             if SCHEME.match(cmd.args["text"].strip()):
@@ -2363,6 +2442,13 @@ class Brain:
                 error="no frames captured (Screen Recording permission? The Mac app also holds frames while Accessibility is off or a focused password field cannot be hidden)",
             )
         utterance = self.transcript[-1] if self.transcript else task
+        doc_hints = build_document_hints(task)
+        if doc_hints:
+            for dh in doc_hints:
+                if dh not in self.hints:
+                    self.hints.append(dh)
+                if dh not in self.private_hints:
+                    self.private_hints.append(dh)
         await self.ground_target(utterance, self.ring.newest() or first)
         result = RunResult("max_turns")
         turn = 0
@@ -2386,6 +2472,35 @@ class Brain:
                     await asyncio.sleep(0.1)
                 self.interrupted.clear()
                 self.feedback.append("The user interrupted; re-check the screen before acting.")
+            if (
+                self._win_app_launch_pending
+                and not self.cfg.dry_run
+                and not self.cfg.guide
+                and resolve_platform(self.cfg.platform) == "windows"
+            ):
+                # Give a newly launched Windows app time to appear before the next turn's screenshot,
+                # and remind the planner not to re-search Start if it is already open or still loading.
+                elapsed = self.clock.now() - (self._last_dispatch_t or 0.0)
+                if elapsed < 3.5:
+                    await self._blip_sleep(3.5 - elapsed)
+                self._win_app_launch_pending = False
+                self.feedback.append(
+                    "An app launch via Start just ran. Check Open windows and the taskbar first—if the app "
+                    "is already open or still loading, click its taskbar icon or wait instead of pressing win again."
+                )
+            if (
+                not self.cfg.dry_run
+                and not self.cfg.guide
+                and resolve_platform(self.cfg.platform) == "windows"
+                and sys.platform == "win32"
+            ):
+                titles = _visible_window_titles()
+                if titles:
+                    self.hints = [h for h in self.hints if not h.startswith("Open windows:")]
+                    self.private_hints = [h for h in self.private_hints if not h.startswith("Open windows:")]
+                    win_hint = "Open windows: " + "; ".join(titles[:12])
+                    self.hints.append(win_hint)
+                    self.private_hints.append(win_hint)
             if (why := await self._wait_frames()) is not None:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
